@@ -1,7 +1,7 @@
 {
-  "name": "The Book of Enoch — Modern Edition",
+  "name": "The Book of Enoch — Ancient Codex Edition",
   "short_name": "Book of Enoch",
-  "description": "A modern synthesis of the Book of Enoch, drawing from the historic translations of R.H. Charles and Richard Laurence.",
+  "description": "The Book of Enoch, harmonized from R. H. Charles and Richard Laurence, presented as an ancient Second Temple parchment scroll.",
   "icons": [
     {
       "src": "icon-192.png",
@@ -16,8 +16,8 @@
       "purpose": "any"
     }
   ],
-  "theme_color": "#121316",
-  "background_color": "#121316",
+  "theme_color": "#241a12",
+  "background_color": "#241a12",
   "display": "standalone",
   "start_url": "./",
   "scope": "./"

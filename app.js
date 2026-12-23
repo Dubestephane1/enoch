@@ -1,18 +1,77 @@
 // State Management
 let currentSectionId = 1;
-let currentChapterNum = 1;
-let currentFontSize = 19; // Default px
-let activeTheme = 'dark'; // 'dark' | 'light' | 'sepia'
+let currentChapterNum = '1';
+let currentFontSize = 20; // Default px
+let activeTheme = 'parchment'; // 'parchment' | 'lamp' | 'stone'
 let parsedChapters = []; // Parsed list of chapters for current section
-let currentSpeakingElement = null; // Verse item currently being read aloud
+let currentSpeakingElement = null;
+let currentSpeakingText = '';
 let speechSynth = window.speechSynthesis || null;
 let speechAvailable = 'speechSynthesis' in window;
-let speechRate = 0.92; // Default speech speed rate (0.5 to 1.5)
-let selectedVoiceURI = ''; // User chosen voice identifier
+let speechRate = 0.9; // Synced with speed-slider value="0.9" step="0.05"
+let selectedVoiceURI = '';
+let searchMarks = [];
+let activeMatchIndex = -1;
+
+const ROMAN_SCROLLS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+
+const THEME_CONFIG = {
+  parchment: {
+    label: 'Aged Parchment',
+    nextLabel: 'Oil Lamp (Night)',
+    icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 21h12a2 2 0 0 0 2-2v-2H10v2a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v3h4"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M10 8h5"/><path d="M10 12h5"/></svg>`
+  },
+  lamp: {
+    label: 'Oil Lamp (Night)',
+    nextLabel: 'Limestone Tablet',
+    icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c1.5 2.5 3.5 4.2 3.5 6.8a3.5 3.5 0 1 1-7 0C8.5 6.2 10.5 4.5 12 2z"/><path d="M5 15h14l-2 5H7l-2-5z"/><path d="M19 15c1.5 0 2.5-1 2.5-2.2"/></svg>`
+  },
+  stone: {
+    label: 'Limestone Tablet',
+    nextLabel: 'Aged Parchment',
+    icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg>`
+  }
+};
+
+const VERSE_SPEAKER_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>`;
+
+// Safe localStorage helpers (prevents crashes in restricted/private contexts)
+function safeGetItem(key) {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetItem(key, value) {
+  try {
+    window.localStorage.setItem(key, String(value));
+  } catch {
+    // Ignore storage quota or sandbox errors
+  }
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeRegExp(string) {
+  return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function toRomanScroll(num) {
+  return ROMAN_SCROLLS[num - 1] || String(num);
+}
 
 // Generalized parser for any section markdown
 function parseSectionMarkdown(rawText) {
-  const lines = rawText.split('\n');
+  const lines = rawText.split(/\r?\n/);
   const chapters = [];
   let currentChapter = null;
   let currentPartBanner = null;
@@ -23,9 +82,14 @@ function parseSectionMarkdown(rawText) {
 
     // Check for Part headers / Group headings
     if (line.startsWith('PART ONE:') || line.startsWith('PART TWO:') || line.startsWith('PART THREE:')) {
+      let range = '';
+      if (lines[i + 1] && lines[i + 1].trim().startsWith('Chapters')) {
+        range = lines[i + 1].trim();
+        i++; // Consume the range line so it never leaks into a chapter
+      }
       currentPartBanner = {
         title: line,
-        range: lines[i + 1] && lines[i + 1].startsWith('Chapters') ? lines[i + 1].trim() : ''
+        range
       };
       continue;
     }
@@ -38,17 +102,23 @@ function parseSectionMarkdown(rawText) {
       continue;
     }
 
-    // Check for Chapter header e.g. "Chapter 37, XXXVII", "Chapter 91-a, XCI-a", or "Chapter 38, XXXVIII - The First Parable"
-    const chapMatch = line.match(/^Chapter\s+([\w-]+)(?:,\s*([\w-]+))?(?:\s*-\s*(.+))?$/i);
+    // Check for Chapter header:
+    // e.g. "Chapter 37, XXXVII"
+    // e.g. "Chapter 91-a, XCI-a"
+    // e.g. "Chapter 91-b, XCI-b (Relocated as per manuscripts)"
+    // e.g. "Chapter 38, XXXVIII - The First Parable"
+    const chapMatch = line.match(
+      /^Chapter\s+(\d+(?:-[a-z]+)?)(?:,\s*([IVXLCDM]+(?:-[a-z]+)?))?(?:\s+(?:[-–—]\s*(.+)|\((.+)\)))?$/i
+    );
     if (chapMatch) {
       const num = chapMatch[1];
       const roman = chapMatch[2] || '';
-      const subtitle = chapMatch[3] || '';
+      const subtitle = (chapMatch[3] || chapMatch[4] || '').trim();
 
       currentChapter = {
         number: num,
-        roman: roman,
-        subtitle: subtitle,
+        roman,
+        subtitle,
         partBanner: currentPartBanner,
         verses: []
       };
@@ -77,26 +147,37 @@ function parseSectionMarkdown(rawText) {
   return chapters;
 }
 
-// Render Section Sidebar List
+// Render Section Sidebar List (semantic buttons for full keyboard accessibility)
 function renderSectionsSidebar() {
   const container = document.getElementById('sections-accordion');
   if (!container) return;
   container.innerHTML = '';
 
   ENOCH_SECTIONS.forEach(sec => {
-    const item = document.createElement('div');
-    item.className = `section-item ${sec.id === currentSectionId ? 'active' : ''} ${sec.status === 'planned' ? 'disabled' : ''}`;
+    const isActive = sec.id === currentSectionId;
+    const isPlanned = sec.status === 'planned';
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = `section-item ${isActive ? 'active' : ''} ${isPlanned ? 'disabled' : ''}`;
+    item.disabled = isPlanned;
+    if (isActive) {
+      item.setAttribute('aria-current', 'true');
+    }
+
     item.innerHTML = `
-      <div class="sec-title">Section ${sec.id}: ${sec.title}</div>
-      <div class="sec-desc">${sec.range} ${sec.status === 'planned' ? '• (Coming Soon)' : '• Ready to read'}</div>
+      <span class="sec-title">Scroll ${toRomanScroll(sec.id)} · ${escapeHtml(sec.title)}</span>
+      <span class="sec-desc">${escapeHtml(sec.range)}${isPlanned ? ' · (Sealed)' : ''}</span>
     `;
 
     if (sec.status === 'available') {
       item.addEventListener('click', () => {
         selectSection(sec.id);
+        if (window.innerWidth <= 900) {
+          closeSidebar();
+        }
       });
     } else {
-      item.title = "This section is in progress and will be available once translated.";
+      item.title = 'This scroll is in progress and will be unsealed once translated.';
     }
 
     container.appendChild(item);
@@ -108,16 +189,19 @@ function renderChapterChips() {
   const grid = document.getElementById('chapter-chips-grid');
   const label = document.getElementById('current-section-chips-label');
   if (label) {
-    label.textContent = `SECTION ${currentSectionId} CHAPTERS`;
+    label.textContent = `SCROLL ${toRomanScroll(currentSectionId)} · CHAPTERS`;
   }
   if (!grid) return;
   grid.innerHTML = '';
 
   parsedChapters.forEach(chap => {
     const chip = document.createElement('button');
-    chip.className = `chip-btn ${chap.number === currentChapterNum ? 'active' : ''}`;
+    chip.type = 'button';
+    const isActive = String(chap.number) === String(currentChapterNum);
+    chip.className = `chip-btn ${isActive ? 'active' : ''}`;
+    chip.dataset.chapter = String(chap.number);
     chip.textContent = chap.number;
-    chip.title = `Chapter ${chap.number}${chap.subtitle ? ': ' + chap.subtitle : ''}`;
+    chip.title = `Chapter ${chap.number}${chap.roman ? ' [' + chap.roman + ']' : ''}${chap.subtitle ? ' — ' + chap.subtitle : ''}`;
     chip.addEventListener('click', () => {
       goToChapter(chap.number);
       if (window.innerWidth <= 900) {
@@ -128,17 +212,36 @@ function renderChapterChips() {
   });
 }
 
+// Format verse text with safe escaping, search highlights, and illuminated drop cap
+function formatVerseHtml(rawText, searchFilter, isOpeningVerse) {
+  const trimmedSearch = searchFilter ? searchFilter.trim() : '';
+
+  if (trimmedSearch) {
+    const safeText = escapeHtml(rawText);
+    const regex = new RegExp(`(${escapeRegExp(escapeHtml(trimmedSearch))})`, 'gi');
+    return safeText.replace(regex, '<mark>$1</mark>');
+  }
+
+  // Add rubricated illuminated drop cap to the opening letter of verse 1
+  if (isOpeningVerse && /^[A-Za-z]/.test(rawText)) {
+    const firstChar = escapeHtml(rawText.charAt(0));
+    const restText = escapeHtml(rawText.slice(1));
+    return `<span class="drop-cap">${firstChar}</span>${restText}`;
+  }
+
+  return escapeHtml(rawText);
+}
+
 // Render the Content
 function renderCurrentContent(searchFilter = '') {
   const container = document.getElementById('book-text-area');
   if (!container) return;
 
   container.innerHTML = '';
+  searchMarks = [];
+  activeMatchIndex = -1;
 
-  // Filter or show all chapters in current section
-  const chaptersToDisplay = parsedChapters;
-
-  chaptersToDisplay.forEach(chap => {
+  parsedChapters.forEach(chap => {
     const chapBlock = document.createElement('section');
     chapBlock.className = 'chapter-block';
     chapBlock.id = `chapter-${chap.number}`;
@@ -148,50 +251,56 @@ function renderCurrentContent(searchFilter = '') {
     if (chap.partBanner) {
       html += `
         <div class="part-header-banner">
-          <div class="part-title">${chap.partBanner.title}</div>
-          ${chap.partBanner.range ? `<div class="part-range">${chap.partBanner.range}</div>` : ''}
+          <div class="part-title">${escapeHtml(chap.partBanner.title)}</div>
+          ${chap.partBanner.range ? `<div class="part-range">${escapeHtml(chap.partBanner.range)}</div>` : ''}
         </div>
       `;
     }
 
     html += `
       <div class="chapter-header">
-        <h3 class="chapter-title">Chapter ${chap.number} ${chap.roman ? `<span style="font-size:0.85em; opacity:0.75;">[${chap.roman}]</span>` : ''}</h3>
-        ${chap.subtitle ? `<div class="chapter-subtitle">${chap.subtitle}</div>` : ''}
+        <div class="chapter-kicker">❖ CAPUT ${escapeHtml(chap.roman || chap.number)} ❖</div>
+        <h3 class="chapter-title">Chapter ${escapeHtml(chap.number)}${chap.roman ? `<span class="chapter-roman">[${escapeHtml(chap.roman)}]</span>` : ''}</h3>
+        ${chap.subtitle ? `<div class="chapter-subtitle">${escapeHtml(chap.subtitle)}</div>` : ''}
       </div>
-      <div class="verses-container">
+      <div class="verses-container"></div>
     `;
 
-    html += `</div>`;
     chapBlock.innerHTML = html;
-
     const versesContainer = chapBlock.querySelector('.verses-container');
 
-    chap.verses.forEach(v => {
-      let verseText = v.text;
-      if (searchFilter && searchFilter.trim() !== '') {
-        const regex = new RegExp(`(${escapeRegExp(searchFilter)})`, 'gi');
-        verseText = verseText.replace(regex, '<mark>$1</mark>');
-      }
+    chap.verses.forEach((v, idx) => {
+      const isOpening = idx === 0 && !searchFilter;
+      const verseHtml = formatVerseHtml(v.text, searchFilter, isOpening);
 
       const verseItem = document.createElement('div');
-      verseItem.className = 'verse-item';
+      verseItem.className = `verse-item${isOpening ? ' opening-verse' : ''}`;
       verseItem.id = `c${chap.number}-v${v.num}`;
-      verseItem.title = `Click to listen to Chapter ${chap.number}:${v.num}`;
+      verseItem.tabIndex = 0;
+      verseItem.setAttribute('role', 'button');
+      verseItem.setAttribute('aria-pressed', 'false');
+      verseItem.title = `Listen to Chapter ${chap.number}, Verse ${v.num}`;
+
       verseItem.innerHTML = `
         <span class="verse-num">
-          <span class="verse-speak-icon">🔊</span>
-          ${v.num}
+          <span class="verse-speak-icon">${VERSE_SPEAKER_SVG}</span>
+          ${escapeHtml(v.num)}
         </span>
-        <span class="verse-text">${verseText}</span>
+        <span class="verse-text">${verseHtml}</span>
       `;
 
-      // Click to read aloud
-      verseItem.addEventListener('click', () => {
-        // Prevent if user is just highlighting/selecting text
+      const activateVerse = () => {
         const selection = window.getSelection();
         if (selection && selection.toString().trim().length > 0) return;
         speakVerse(v.text, verseItem);
+      };
+
+      verseItem.addEventListener('click', activateVerse);
+      verseItem.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          speakVerse(v.text, verseItem);
+        }
       });
 
       versesContainer.appendChild(verseItem);
@@ -200,32 +309,41 @@ function renderCurrentContent(searchFilter = '') {
     container.appendChild(chapBlock);
   });
 
+  if (searchFilter && searchFilter.trim() !== '') {
+    searchMarks = Array.from(container.querySelectorAll('mark'));
+  }
+
   updateStatusDisplay();
 }
 
-function escapeRegExp(string) {
-  return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-// Text-to-Speech Engine
+// Text-to-Speech Engine (Oral Recitation)
 function populateVoiceList() {
   if (!speechAvailable) return;
   const select = document.getElementById('voice-select');
   if (!select) return;
 
   const voices = speechSynth.getVoices();
-  // Filter for English voices for best reading experience of Enoch translation
   const englishVoices = voices.filter(v => v.lang.startsWith('en'));
   const listToRender = englishVoices.length > 0 ? englishVoices : voices;
 
   select.innerHTML = '';
 
-  // Natural / premium voices prioritization
+  if (listToRender.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'Default Voice';
+    select.appendChild(opt);
+    return;
+  }
+
   listToRender.forEach(voice => {
     const option = document.createElement('option');
     option.value = voice.voiceURI;
-    // Mark natural/online voices so user easily picks good ones
-    const isNatural = voice.name.includes('Natural') || voice.name.includes('Online') || voice.name.includes('Google') || voice.name.includes('Neural');
+    const isNatural =
+      voice.name.includes('Natural') ||
+      voice.name.includes('Online') ||
+      voice.name.includes('Google') ||
+      voice.name.includes('Neural');
     option.textContent = `${voice.name} (${voice.lang})${isNatural ? ' ★' : ''}`;
     if (voice.voiceURI === selectedVoiceURI) {
       option.selected = true;
@@ -233,13 +351,26 @@ function populateVoiceList() {
     select.appendChild(option);
   });
 
-  // If none selected yet, choose first natural voice or default
   if (!selectedVoiceURI && listToRender.length > 0) {
-    const preferred = listToRender.find(v => v.name.includes('Natural') || v.name.includes('Online') || v.name.includes('Daniel') || v.name.includes('Google')) || listToRender[0];
+    const preferred =
+      listToRender.find(
+        v =>
+          v.name.includes('Natural') ||
+          v.name.includes('Online') ||
+          v.name.includes('Daniel') ||
+          v.name.includes('Google')
+      ) || listToRender[0];
     if (preferred) {
       selectedVoiceURI = preferred.voiceURI;
       select.value = preferred.voiceURI;
     }
+  }
+}
+
+function updateSpeechButtons(isPlaying) {
+  const stopBtn = document.getElementById('speech-stop-btn');
+  if (stopBtn) {
+    stopBtn.hidden = !isPlaying;
   }
 }
 
@@ -249,81 +380,85 @@ function stopSpeech() {
   }
   if (currentSpeakingElement) {
     currentSpeakingElement.classList.remove('speaking');
+    currentSpeakingElement.setAttribute('aria-pressed', 'false');
     currentSpeakingElement = null;
+    currentSpeakingText = '';
   }
-  const speechBtn = document.getElementById('speech-toggle-btn');
-  if (speechBtn) {
-    speechBtn.querySelector('.speech-icon').textContent = '🔊';
-  }
+  updateSpeechButtons(false);
 }
 
-function speakVerse(text, element) {
+function speakVerse(text, element, forceRestart = false) {
   if (!speechAvailable) {
-    alert('Text-to-speech is not supported in this browser.');
+    alert('Oral recitation (Text-to-Speech) is not supported in this browser.');
     return;
   }
 
-  // If clicking the verse that is currently playing, toggle stop
-  if (currentSpeakingElement === element && speechSynth.speaking) {
+  // Toggle stop when clicking the same verse (unless explicitly restarting for voice/speed change)
+  if (!forceRestart && currentSpeakingElement === element && speechSynth.speaking) {
     stopSpeech();
     return;
   }
 
-  // Stop any active utterance first
   stopSpeech();
 
-  // Create new utterance
   const cleanText = text.replace(/\[.*?\]/g, '').trim();
   const utterance = new SpeechSynthesisUtterance(cleanText);
-
-  // Speed and Pitch settings
   utterance.rate = speechRate;
-  utterance.pitch = 0.98;
+  utterance.pitch = 0.96;
 
-  // Use selected voice
   const voices = speechSynth.getVoices();
   if (selectedVoiceURI) {
     const matchedVoice = voices.find(v => v.voiceURI === selectedVoiceURI);
     if (matchedVoice) utterance.voice = matchedVoice;
   } else {
-    const naturalVoice = voices.find(v => (v.name.includes('Natural') || v.name.includes('Google') || v.name.includes('Daniel') || v.name.includes('Arthur')) && v.lang.startsWith('en')) ||
-      voices.find(v => v.lang.startsWith('en'));
+    const naturalVoice =
+      voices.find(
+        v =>
+          (v.name.includes('Natural') ||
+            v.name.includes('Google') ||
+            v.name.includes('Daniel') ||
+            v.name.includes('Arthur')) &&
+          v.lang.startsWith('en')
+      ) || voices.find(v => v.lang.startsWith('en'));
     if (naturalVoice) utterance.voice = naturalVoice;
   }
 
-  // Visual cues
   currentSpeakingElement = element;
+  currentSpeakingText = text;
   element.classList.add('speaking');
-  const speechBtn = document.getElementById('speech-toggle-btn');
-  if (speechBtn) {
-    speechBtn.querySelector('.speech-icon').textContent = '⏹️';
-  }
+  element.setAttribute('aria-pressed', 'true');
+  updateSpeechButtons(true);
 
-  utterance.onend = () => {
+  const clearIfCurrent = () => {
     if (currentSpeakingElement === element) {
       element.classList.remove('speaking');
+      element.setAttribute('aria-pressed', 'false');
       currentSpeakingElement = null;
-      if (speechBtn) speechBtn.querySelector('.speech-icon').textContent = '🔊';
+      currentSpeakingText = '';
+      updateSpeechButtons(false);
     }
   };
 
-  utterance.onerror = () => {
-    if (currentSpeakingElement === element) {
-      element.classList.remove('speaking');
-      currentSpeakingElement = null;
-      if (speechBtn) speechBtn.querySelector('.speech-icon').textContent = '🔊';
-    }
-  };
+  utterance.onend = clearIfCurrent;
+  utterance.onerror = clearIfCurrent;
 
   speechSynth.speak(utterance);
 }
 
 // Chapter Navigation
+function syncActiveChip(chapterId) {
+  const idStr = String(chapterId);
+  document.querySelectorAll('.chip-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.chapter === idStr);
+  });
+}
+
 function goToChapter(identifier) {
   if (parsedChapters.length === 0) return;
-  
-  // Find chapter by exact match or by index
-  let targetIndex = parsedChapters.findIndex(c => String(c.number) === String(identifier));
+
+  let targetIndex = parsedChapters.findIndex(
+    c => String(c.number).toLowerCase() === String(identifier).toLowerCase()
+  );
   if (targetIndex === -1) {
     if (typeof identifier === 'number') {
       targetIndex = Math.max(0, Math.min(parsedChapters.length - 1, identifier));
@@ -333,9 +468,9 @@ function goToChapter(identifier) {
   }
 
   const targetChap = parsedChapters[targetIndex];
-  currentChapterNum = targetChap.number;
+  currentChapterNum = String(targetChap.number);
 
-  renderChapterChips();
+  syncActiveChip(currentChapterNum);
   updateStatusDisplay();
 
   const targetEl = document.getElementById(`chapter-${targetChap.number}`);
@@ -346,8 +481,11 @@ function goToChapter(identifier) {
 
 function navigateStep(direction) {
   if (parsedChapters.length === 0) return;
-  const currentIndex = parsedChapters.findIndex(c => String(c.number) === String(currentChapterNum));
-  const newIndex = currentIndex + direction;
+  const currentIndex = parsedChapters.findIndex(
+    c => String(c.number) === String(currentChapterNum)
+  );
+  const baseIndex = currentIndex === -1 ? 0 : currentIndex;
+  const newIndex = baseIndex + direction;
   if (newIndex >= 0 && newIndex < parsedChapters.length) {
     goToChapter(parsedChapters[newIndex].number);
   }
@@ -359,187 +497,345 @@ function updateStatusDisplay() {
     const totalSections = ENOCH_SECTIONS.length;
     const sec = ENOCH_SECTIONS.find(s => s.id === currentSectionId);
     const secTitle = sec ? sec.title : '';
-    display.textContent = `Section ${currentSectionId} of ${totalSections}: ${secTitle}`;
+    display.textContent = `Scroll ${toRomanScroll(currentSectionId)} of ${toRomanScroll(totalSections)} · ${secTitle}`;
   }
 
-  // Update prev/next section button states
+  // Check actual availability of previous/next sections
   const prevBtn = document.getElementById('prev-sec-btn');
   const nextBtn = document.getElementById('next-sec-btn');
-  if (prevBtn) prevBtn.disabled = currentSectionId <= 1;
-  if (nextBtn) nextBtn.disabled = currentSectionId >= ENOCH_SECTIONS.filter(s => s.status === 'available').length;
+  const hasPrev = ENOCH_SECTIONS.some(s => s.id === currentSectionId - 1 && s.status === 'available');
+  const hasNext = ENOCH_SECTIONS.some(s => s.id === currentSectionId + 1 && s.status === 'available');
+  if (prevBtn) prevBtn.disabled = !hasPrev;
+  if (nextBtn) nextBtn.disabled = !hasNext;
+}
+
+// Clear search UI state cleanly
+function clearSearchUI(rerender = false) {
+  const desktopInput = document.getElementById('quick-search');
+  const mobileInput = document.getElementById('mobile-quick-search');
+  const desktopCount = document.getElementById('search-count');
+  const mobileCount = document.getElementById('mobile-search-count');
+  const navBtns = document.getElementById('search-nav-btns');
+  const clearBtn = document.getElementById('search-clear-btn');
+
+  if (desktopInput) desktopInput.value = '';
+  if (mobileInput) mobileInput.value = '';
+  if (desktopCount) desktopCount.textContent = '';
+  if (mobileCount) mobileCount.textContent = '';
+  if (navBtns) navBtns.hidden = true;
+  if (clearBtn) clearBtn.hidden = true;
+
+  searchMarks = [];
+  activeMatchIndex = -1;
+
+  if (rerender) {
+    renderCurrentContent();
+  }
 }
 
 // Section Selector
-function selectSection(secId) {
+function selectSection(secId, targetChapter = null) {
   if (!RAW_SECTIONS[secId]) return;
   stopSpeech();
-  currentSectionId = secId;
-  localStorage.setItem('enoch_current_section', secId);
+  clearSearchUI(false);
 
-  // Parse new section
+  currentSectionId = secId;
+  safeSetItem('enoch_current_section', secId);
+
   parsedChapters = parseSectionMarkdown(RAW_SECTIONS[secId]);
-  currentChapterNum = parsedChapters[0] ? parsedChapters[0].number : 1;
+  currentChapterNum = targetChapter
+    ? String(targetChapter)
+    : parsedChapters[0]
+      ? String(parsedChapters[0].number)
+      : '1';
 
   renderSectionsSidebar();
   renderChapterChips();
   renderCurrentContent();
   updateStatusDisplay();
 
-  // Scroll to top of content
-  window.scrollTo({ top: 0, behavior: 'smooth' });
+  if (targetChapter) {
+    goToChapter(targetChapter);
+  } else {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
 }
 
 // Font Size Controls
 function setFontSize(size) {
-  currentFontSize = Math.min(32, Math.max(14, size));
+  currentFontSize = Math.min(32, Math.max(15, size));
   document.documentElement.style.setProperty('--user-font-size', `${currentFontSize}px`);
-  localStorage.setItem('enoch_fontsize', currentFontSize);
+  safeSetItem('enoch_fontsize', currentFontSize);
 }
 
-// Theme Controls
+// Theme Controls ('parchment' | 'lamp' | 'stone')
 function setTheme(theme) {
-  activeTheme = theme;
-  document.documentElement.setAttribute('data-theme', theme);
-  localStorage.setItem('enoch_theme', theme);
+  const validTheme = THEME_CONFIG[theme] ? theme : 'parchment';
+  activeTheme = validTheme;
+  document.documentElement.setAttribute('data-theme', validTheme);
+  safeSetItem('enoch_theme_v2', validTheme);
 
-  // Keep the browser UI (address bar / status bar) in step with the active theme
   const themeMeta = document.querySelector('meta[name="theme-color"]');
   if (themeMeta) {
-    const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg-primary').trim();
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg-nav').trim();
     if (bg) themeMeta.setAttribute('content', bg);
   }
 
   const iconEl = document.querySelector('.theme-icon');
+  const btn = document.getElementById('theme-toggle-btn');
+  const cfg = THEME_CONFIG[validTheme];
   if (iconEl) {
-    if (theme === 'dark') iconEl.textContent = '🌙';
-    else if (theme === 'light') iconEl.textContent = '☀️';
-    else iconEl.textContent = '📜'; // sepia
+    iconEl.innerHTML = cfg.icon;
+  }
+  if (btn) {
+    btn.title = `${cfg.label} — click for ${cfg.nextLabel}`;
+    btn.setAttribute('aria-label', `Current surface: ${cfg.label}. Switch to ${cfg.nextLabel}`);
   }
 }
 
 function cycleTheme() {
-  if (activeTheme === 'dark') setTheme('light');
-  else if (activeTheme === 'light') setTheme('sepia');
-  else setTheme('dark');
+  if (activeTheme === 'parchment') setTheme('lamp');
+  else if (activeTheme === 'lamp') setTheme('stone');
+  else setTheme('parchment');
 }
 
-// Sidebar Drawer
+// Sidebar Drawer (mobile) & Collapsible Index (desktop)
 function openSidebar() {
-  document.getElementById('sidebar')?.classList.add('open');
-  document.getElementById('sidebar-overlay')?.classList.add('active');
+  const sidebar = document.getElementById('sidebar');
+  const overlay = document.getElementById('sidebar-overlay');
+  const toggleBtn = document.getElementById('toggle-sidebar-btn');
+
+  if (window.innerWidth <= 900) {
+    sidebar?.classList.add('open');
+    overlay?.classList.add('active');
+  } else {
+    sidebar?.classList.remove('collapsed');
+  }
+  toggleBtn?.setAttribute('aria-expanded', 'true');
 }
 
 function closeSidebar() {
-  document.getElementById('sidebar')?.classList.remove('open');
-  document.getElementById('sidebar-overlay')?.classList.remove('active');
+  const sidebar = document.getElementById('sidebar');
+  const overlay = document.getElementById('sidebar-overlay');
+  const toggleBtn = document.getElementById('toggle-sidebar-btn');
+
+  if (window.innerWidth <= 900) {
+    sidebar?.classList.remove('open');
+    overlay?.classList.remove('active');
+  } else {
+    sidebar?.classList.add('collapsed');
+  }
+  toggleBtn?.setAttribute('aria-expanded', 'false');
 }
 
-// Reading Progress Bar & Scroll Spy
+function toggleSidebar() {
+  const sidebar = document.getElementById('sidebar');
+  if (!sidebar) return;
+
+  if (window.innerWidth <= 900) {
+    if (sidebar.classList.contains('open')) closeSidebar();
+    else openSidebar();
+  } else {
+    if (sidebar.classList.contains('collapsed')) openSidebar();
+    else closeSidebar();
+  }
+}
+
+// Reading Progress Bar & Scroll Spy (handles both numeric & 91-a / 91-b chapters)
 function handleScroll() {
-  const scrollTop = window.scrollY;
+  const scrollTop = Math.max(window.scrollY || 0, document.documentElement.scrollTop || 0);
   const docHeight = document.documentElement.scrollHeight - window.innerHeight;
-  const progress = docHeight > 0 ? (scrollTop / docHeight) * 100 : 0;
+  const atBottom = docHeight > 0 && scrollTop >= docHeight - 6;
+  const progress = atBottom ? 100 : docHeight > 0 ? Math.min(100, Math.max(0, (scrollTop / docHeight) * 100)) : 0;
 
   const bar = document.getElementById('reading-progress');
   if (bar) bar.style.width = `${progress}%`;
 
-  // Back to top button visibility
   const backToTop = document.getElementById('back-to-top');
   if (backToTop) {
-    if (scrollTop > 400) {
-      backToTop.classList.add('show');
-    } else {
-      backToTop.classList.remove('show');
-    }
+    backToTop.classList.toggle('show', scrollTop > 400);
   }
 
-  // Active chapter tracking based on viewport
   const chapterElements = document.querySelectorAll('.chapter-block');
-  for (let el of chapterElements) {
-    const rect = el.getBoundingClientRect();
-    if (rect.top <= 160 && rect.bottom >= 160) {
-      const match = el.id.match(/^chapter-(\d+)$/);
-      if (match) {
-        const activeNum = parseInt(match[1], 10);
-        if (activeNum !== currentChapterNum) {
-          currentChapterNum = activeNum;
-          updateStatusDisplay();
-          // Update active chip highlight without re-rendering everything
-          document.querySelectorAll('.chip-btn').forEach(b => {
-            b.classList.toggle('active', parseInt(b.textContent, 10) === activeNum);
-          });
-        }
+  if (chapterElements.length === 0) return;
+
+  let activeEl = null;
+  if (atBottom) {
+    activeEl = chapterElements[chapterElements.length - 1];
+  } else {
+    for (const el of chapterElements) {
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= 200) {
+        activeEl = el;
+      } else {
+        break;
       }
-      break;
+    }
+    if (!activeEl) activeEl = chapterElements[0];
+  }
+
+  if (activeEl) {
+    const match = activeEl.id.match(/^chapter-(.+)$/);
+    if (match) {
+      const activeId = match[1];
+      if (activeId !== String(currentChapterNum)) {
+        currentChapterNum = activeId;
+        syncActiveChip(activeId);
+      }
     }
   }
 }
 
-// Search
+// Highlight & scroll to a specific search match index
+function focusSearchMatch(index) {
+  if (searchMarks.length === 0) return;
+  const wrapped = ((index % searchMarks.length) + searchMarks.length) % searchMarks.length;
+
+  if (activeMatchIndex >= 0 && searchMarks[activeMatchIndex]) {
+    searchMarks[activeMatchIndex].classList.remove('current-match');
+  }
+
+  activeMatchIndex = wrapped;
+  const target = searchMarks[activeMatchIndex];
+  target.classList.add('current-match');
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+  // Immediately sync active chapter chip to the matched chapter
+  const chapterEl = target.closest('.chapter-block');
+  if (chapterEl) {
+    const match = chapterEl.id.match(/^chapter-(.+)$/);
+    if (match) {
+      currentChapterNum = match[1];
+      syncActiveChip(match[1]);
+    }
+  }
+
+  const statusText = `${activeMatchIndex + 1}/${searchMarks.length}`;
+  const desktopCount = document.getElementById('search-count');
+  const mobileCount = document.getElementById('mobile-search-count');
+  if (desktopCount) desktopCount.textContent = statusText;
+  if (mobileCount) mobileCount.textContent = statusText;
+}
+
+// Try matching a chapter query across the current section (or all sections)
+function findChapterByQuery(rawQuery) {
+  const chapQuery = rawQuery.match(/^(?:chapter|chap|ch\.?|caput)?\s*(\d+(?:-[ab])?|[ivxlcdm]+(?:-[ab])?)$/i);
+  if (!chapQuery) return null;
+
+  const token = chapQuery[1].toLowerCase();
+
+  // Check current section first
+  const localMatch = parsedChapters.find(
+    c => c.number.toLowerCase() === token || (c.roman && c.roman.toLowerCase() === token)
+  );
+  if (localMatch) {
+    return { sectionId: currentSectionId, chapterNum: localMatch.number };
+  }
+
+  // Check all other available sections
+  for (const sec of ENOCH_SECTIONS) {
+    if (sec.status !== 'available' || sec.id === currentSectionId || !RAW_SECTIONS[sec.id]) continue;
+    const chaps = parseSectionMarkdown(RAW_SECTIONS[sec.id]);
+    const hit = chaps.find(
+      c => c.number.toLowerCase() === token || (c.roman && c.roman.toLowerCase() === token)
+    );
+    if (hit) {
+      return { sectionId: sec.id, chapterNum: hit.number };
+    }
+  }
+
+  return null;
+}
+
+// Search (Supports both Chapter Jumping and Verse Text Highlighting)
 function handleSearch(query) {
-  const trimmed = query.trim().toLowerCase();
-  const countEl = document.getElementById('search-count');
+  const trimmed = query.trim();
+  const desktopCount = document.getElementById('search-count');
+  const mobileCount = document.getElementById('mobile-search-count');
+  const navBtns = document.getElementById('search-nav-btns');
+  const clearBtn = document.getElementById('search-clear-btn');
+
+  // Keep desktop and mobile inputs synced
+  const desktopInput = document.getElementById('quick-search');
+  const mobileInput = document.getElementById('mobile-quick-search');
+  if (desktopInput && desktopInput.value !== query) desktopInput.value = query;
+  if (mobileInput && mobileInput.value !== query) mobileInput.value = query;
 
   if (!trimmed) {
-    if (countEl) countEl.textContent = '';
-    renderCurrentContent();
+    clearSearchUI(true);
     return;
   }
 
-  // Count matches
-  let matchCount = 0;
-  parsedChapters.forEach(c => {
-    c.verses.forEach(v => {
-      const occurrences = (v.text.toLowerCase().match(new RegExp(escapeRegExp(trimmed), 'g')) || []).length;
-      matchCount += occurrences;
-    });
-  });
+  if (clearBtn) clearBtn.hidden = false;
 
-  if (countEl) {
-    countEl.textContent = matchCount > 0 ? `${matchCount} found` : '0 found';
+  // Check if user is seeking a specific chapter (e.g. "14", "Chapter 38", "91-b", "XIV")
+  const isExplicitChapterQuery = /^(?:chapter|chap|ch\.?|caput)\s+/i.test(trimmed) || /^\d+(?:-[ab])?$/i.test(trimmed);
+  if (isExplicitChapterQuery) {
+    const chapTarget = findChapterByQuery(trimmed);
+    if (chapTarget) {
+      if (navBtns) navBtns.hidden = true;
+      if (chapTarget.sectionId !== currentSectionId) {
+        selectSection(chapTarget.sectionId, chapTarget.chapterNum);
+        // Restore query feedback briefly after switching scroll
+        if (desktopInput) desktopInput.value = trimmed;
+        if (mobileInput) mobileInput.value = trimmed;
+        if (clearBtn) clearBtn.hidden = false;
+      } else {
+        renderCurrentContent();
+        goToChapter(chapTarget.chapterNum);
+      }
+      const badge = `Ch. ${chapTarget.chapterNum}`;
+      if (desktopCount) desktopCount.textContent = badge;
+      if (mobileCount) mobileCount.textContent = badge;
+      return;
+    }
   }
 
+  // Otherwise search verse text in the current scroll
   renderCurrentContent(trimmed);
 
-  // Scroll to first mark if any
-  const firstMark = document.querySelector('mark');
-  if (firstMark) {
-    firstMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (searchMarks.length > 0) {
+    if (navBtns) navBtns.hidden = searchMarks.length <= 1;
+    focusSearchMatch(0);
+  } else {
+    if (navBtns) navBtns.hidden = true;
+    if (desktopCount) desktopCount.textContent = '0 found';
+    if (mobileCount) mobileCount.textContent = '0 found';
   }
 }
 
 // Initialize Application
 document.addEventListener('DOMContentLoaded', () => {
   // Restore saved section preference or default to 1
-  const savedSec = parseInt(localStorage.getItem('enoch_current_section'), 10);
+  const savedSec = parseInt(safeGetItem('enoch_current_section'), 10);
   if (savedSec && RAW_SECTIONS[savedSec]) {
     currentSectionId = savedSec;
   }
 
   // Parse Initial Section Data
   parsedChapters = parseSectionMarkdown(RAW_SECTIONS[currentSectionId] || RAW_SECTIONS[1]);
-  currentChapterNum = parsedChapters[0] ? parsedChapters[0].number : 1;
+  currentChapterNum = parsedChapters[0] ? String(parsedChapters[0].number) : '1';
 
-  // Restore saved preferences
-  const savedTheme = localStorage.getItem('enoch_theme') || 'dark';
+  // Restore saved preferences (defaults to 2,000-year-old 'parchment' scroll)
+  const savedTheme = safeGetItem('enoch_theme_v2') || 'parchment';
   setTheme(savedTheme);
 
-  const savedSize = parseInt(localStorage.getItem('enoch_fontsize'), 10);
+  const savedSize = parseInt(safeGetItem('enoch_fontsize'), 10);
   if (savedSize && !isNaN(savedSize)) {
     setFontSize(savedSize);
   }
 
   // Restore saved voice settings
-  const savedRate = localStorage.getItem('enoch_speech_rate');
-  if (savedRate) {
+  const savedRate = safeGetItem('enoch_speech_rate');
+  const slider = document.getElementById('speed-slider');
+  const valDisplay = document.getElementById('speed-val');
+  if (savedRate && !isNaN(parseFloat(savedRate))) {
     speechRate = parseFloat(savedRate);
-    const slider = document.getElementById('speed-slider');
-    const valDisplay = document.getElementById('speed-val');
-    if (slider) slider.value = speechRate;
-    if (valDisplay) valDisplay.textContent = `${speechRate.toFixed(2)}x`;
   }
+  if (slider) slider.value = speechRate;
+  if (valDisplay) valDisplay.textContent = `${speechRate.toFixed(2)}x`;
 
-  const savedVoice = localStorage.getItem('enoch_speech_voice');
+  const savedVoice = safeGetItem('enoch_speech_voice');
   if (savedVoice) {
     selectedVoiceURI = savedVoice;
   }
@@ -556,23 +852,26 @@ document.addEventListener('DOMContentLoaded', () => {
   renderSectionsSidebar();
   renderChapterChips();
   renderCurrentContent();
+  handleScroll();
 
-  // Event Listeners
-  document.getElementById('toggle-sidebar-btn')?.addEventListener('click', () => {
-    const sidebar = document.getElementById('sidebar');
-    if (sidebar?.classList.contains('open')) closeSidebar();
-    else openSidebar();
-  });
-
+  // Sidebar controls
+  document.getElementById('toggle-sidebar-btn')?.addEventListener('click', toggleSidebar);
   document.getElementById('close-sidebar-btn')?.addEventListener('click', closeSidebar);
   document.getElementById('sidebar-overlay')?.addEventListener('click', closeSidebar);
 
+  // Theme switcher
   document.getElementById('theme-toggle-btn')?.addEventListener('click', cycleTheme);
+
+  // Audio controls
+  document.getElementById('speech-stop-btn')?.addEventListener('click', stopSpeech);
+
   document.getElementById('speech-toggle-btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     const popover = document.getElementById('speech-settings-popover');
+    const btn = document.getElementById('speech-toggle-btn');
     if (popover) {
-      popover.classList.toggle('open');
+      const isOpen = popover.classList.toggle('open');
+      btn?.setAttribute('aria-expanded', String(isOpen));
     }
   });
 
@@ -581,33 +880,39 @@ document.addEventListener('DOMContentLoaded', () => {
     const popover = document.getElementById('speech-settings-popover');
     const btn = document.getElementById('speech-toggle-btn');
     if (popover && popover.classList.contains('open')) {
-      if (!popover.contains(e.target) && !btn.contains(e.target)) {
+      if (!popover.contains(e.target) && !btn?.contains(e.target)) {
         popover.classList.remove('open');
+        btn?.setAttribute('aria-expanded', 'false');
       }
     }
   });
 
-  // Voice Selection Dropdown
+  // Voice Selection Dropdown (fixed: restarts active verse with new voice instead of stopping!)
   document.getElementById('voice-select')?.addEventListener('change', (e) => {
     selectedVoiceURI = e.target.value;
-    localStorage.setItem('enoch_speech_voice', selectedVoiceURI);
-    // Restart active speech with new voice if playing
-    if (currentSpeakingElement && speechSynth.speaking) {
-      currentSpeakingElement.click();
+    safeSetItem('enoch_speech_voice', selectedVoiceURI);
+    if (currentSpeakingElement && currentSpeakingText && speechSynth?.speaking) {
+      speakVerse(currentSpeakingText, currentSpeakingElement, true);
     }
   });
 
   // Speed Slider
-  document.getElementById('speed-slider')?.addEventListener('input', (e) => {
+  slider?.addEventListener('input', (e) => {
     speechRate = parseFloat(e.target.value);
-    localStorage.setItem('enoch_speech_rate', speechRate);
-    const valDisplay = document.getElementById('speed-val');
+    safeSetItem('enoch_speech_rate', speechRate);
     if (valDisplay) valDisplay.textContent = `${speechRate.toFixed(2)}x`;
   });
 
+  slider?.addEventListener('change', () => {
+    if (currentSpeakingElement && currentSpeakingText && speechSynth?.speaking) {
+      speakVerse(currentSpeakingText, currentSpeakingElement, true);
+    }
+  });
+
+  // Font size controls
   document.getElementById('font-increase-btn')?.addEventListener('click', () => setFontSize(currentFontSize + 2));
   document.getElementById('font-decrease-btn')?.addEventListener('click', () => setFontSize(currentFontSize - 2));
-  document.getElementById('font-reset-btn')?.addEventListener('click', () => setFontSize(19));
+  document.getElementById('font-reset-btn')?.addEventListener('click', () => setFontSize(20));
 
   // Footer Section Navigation
   document.getElementById('prev-sec-btn')?.addEventListener('click', () => {
@@ -629,28 +934,76 @@ document.addEventListener('DOMContentLoaded', () => {
   // Scroll listener
   window.addEventListener('scroll', handleScroll, { passive: true });
 
-  // Quick search
-  const searchInput = document.getElementById('quick-search');
-  if (searchInput) {
+  // Quick search (desktop + mobile)
+  const wireSearchInput = (inputEl, closeDrawerOnEnter = false) => {
+    if (!inputEl) return;
     let debounceTimer;
-    searchInput.addEventListener('input', (e) => {
+    inputEl.addEventListener('input', (e) => {
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         handleSearch(e.target.value);
-      }, 250);
+      }, 220);
     });
-  }
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (searchMarks.length > 0) {
+          focusSearchMatch(e.shiftKey ? activeMatchIndex - 1 : activeMatchIndex + 1);
+        } else {
+          handleSearch(inputEl.value);
+        }
+        if (closeDrawerOnEnter && window.innerWidth <= 900) {
+          closeSidebar();
+        }
+      } else if (e.key === 'Escape') {
+        clearSearchUI(true);
+        inputEl.blur();
+      }
+    });
+  };
 
-  // Keyboard navigation (Left / Right arrow keys for chapters)
+  wireSearchInput(document.getElementById('quick-search'), false);
+  wireSearchInput(document.getElementById('mobile-quick-search'), true);
+
+  document.getElementById('search-prev-btn')?.addEventListener('click', () => {
+    focusSearchMatch(activeMatchIndex - 1);
+  });
+  document.getElementById('search-next-btn')?.addEventListener('click', () => {
+    focusSearchMatch(activeMatchIndex + 1);
+  });
+  document.getElementById('search-clear-btn')?.addEventListener('click', () => {
+    clearSearchUI(true);
+    document.getElementById('quick-search')?.focus();
+  });
+
+  // Keyboard navigation (ArrowLeft / ArrowRight for chapters; Escape closes popovers/drawer)
   document.addEventListener('keydown', (e) => {
-    // Avoid triggering when focused on input
-    if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+    if (e.key === 'Escape') {
+      const popover = document.getElementById('speech-settings-popover');
+      if (popover?.classList.contains('open')) {
+        popover.classList.remove('open');
+        document.getElementById('speech-toggle-btn')?.setAttribute('aria-expanded', 'false');
+      }
+      if (window.innerWidth <= 900 && document.getElementById('sidebar')?.classList.contains('open')) {
+        closeSidebar();
+      }
+      return;
+    }
 
-    if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+    const active = document.activeElement;
+    if (
+      active &&
+      (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)
+    ) {
+      return;
+    }
+
+    if (e.key === 'ArrowRight') {
       navigateStep(1);
-    } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+    } else if (e.key === 'ArrowLeft') {
       navigateStep(-1);
     }
   });
 });
-
